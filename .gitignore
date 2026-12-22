@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+certs/
+*.pem
+*.key
+*.crt
+*.csr
+*.srl
+*.jsonl
+*.log
+.idea/
