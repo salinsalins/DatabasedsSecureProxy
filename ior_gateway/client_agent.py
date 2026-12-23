@@ -10,6 +10,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from cdr_parser import read_giop_message
 from ior_gateway.giop_ior_rewriter import rewrite_giop_ior_strings
+from ior_gateway.ior_codec import parse_ior_endpoints
 
 logging.basicConfig(
     level=logging.INFO,
@@ -17,7 +18,6 @@ logging.basicConfig(
     datefmt="%Y-%m-%d %H:%M:%S",
 )
 logger = logging.getLogger("TangoClientAgent")
-
 
 def build_client_ssl_context(ca_file: str, cert_file: str, key_file: str) -> ssl.SSLContext:
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
@@ -28,12 +28,13 @@ def build_client_ssl_context(ca_file: str, cert_file: str, key_file: str) -> ssl
     ctx.check_hostname = True
     return ctx
 
-
-def pick_free_local_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("localhost", 0))
-        return sock.getsockname()[1]
-
+def _create_bound_local_socket() -> tuple[socket.socket, int]:
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    sock.bind(("localhost", 0))
+    sock.listen(128)
+    sock.setblocking(False)
+    return sock, sock.getsockname()[1]
 
 async def pipe_raw(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
     try:
@@ -49,40 +50,49 @@ async def pipe_raw(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -
         if not writer.is_closing():
             writer.close()
 
-
 class DynamicTunnelPool:
     def __init__(self, ssl_ctx: ssl.SSLContext):
         self.ssl_ctx = ssl_ctx
         self.endpoints_to_local: dict[tuple[str, int], int] = {}
         self.servers: list[asyncio.AbstractServer] = []
+        self._lock = asyncio.Lock()
 
-    def resolve_endpoint(self, remote_host: str, remote_port: int) -> tuple[str, int]:
+    async def ensure_endpoint(self, remote_host: str, remote_port: int) -> tuple[str, int]:
         key = (remote_host, remote_port)
-        local_port = self.endpoints_to_local.get(key)
-        if local_port is not None:
+        async with self._lock:
+            local_port = self.endpoints_to_local.get(key)
+            if local_port is not None:
+                return ("localhost", local_port)
+
+            sock, local_port = _create_bound_local_socket()
+            server = await asyncio.start_server(
+                lambda r, w: self._handle_ds_client(r, w, remote_host, remote_port),
+                sock=sock,
+            )
+            self.servers.append(server)
+            self.endpoints_to_local[key] = local_port
+            logger.info(
+                f"mTLS tunnel active on localhost port {local_port} -> {remote_host} port {remote_port}"
+            )
             return ("localhost", local_port)
 
-        local_port = pick_free_local_port()
-        self.endpoints_to_local[key] = local_port
-        asyncio.create_task(self._start_tunnel_listener(local_port, remote_host, remote_port))
-        logger.info(
-            f"Scheduled mTLS tunnel on localhost port {local_port} -> {remote_host} port {remote_port}"
-        )
-        return ("localhost", local_port)
+    async def prepare_packet_endpoints(self, packet: bytes) -> None:
+        import re
 
-    async def _start_tunnel_listener(
-        self, local_port: int, remote_host: str, remote_port: int
-    ) -> None:
-        server = await asyncio.start_server(
-            lambda r, w: self._handle_ds_client(r, w, remote_host, remote_port),
-            "localhost",
-            local_port,
-            reuse_address=True,
-        )
-        self.servers.append(server)
-        logger.info(
-            f"mTLS tunnel active on localhost port {local_port} -> {remote_host} port {remote_port}"
-        )
+        for match in re.finditer(rb"IOR:[0-9a-fA-F]{16,}\x00", packet):
+            ior_text = match.group(0)[:-1].decode("ascii", errors="ignore")
+            try:
+                endpoints = parse_ior_endpoints(ior_text)
+            except Exception:
+                continue
+            for ep in endpoints:
+                await self.ensure_endpoint(ep.host, ep.port)
+
+    def resolve_endpoint(self, remote_host: str, remote_port: int) -> tuple[str, int]:
+        local_port = self.endpoints_to_local.get((remote_host, remote_port))
+        if local_port is None:
+            return (remote_host, remote_port)
+        return ("localhost", local_port)
 
     async def _handle_ds_client(
         self,
@@ -111,7 +121,6 @@ class DynamicTunnelPool:
         for srv in self.servers:
             srv.close()
         self.servers.clear()
-
 
 class ClientAgent:
     def __init__(
@@ -153,6 +162,7 @@ class ClientAgent:
                 while True:
                     packet = await read_giop_message(proxy_reader)
                     if len(packet) >= 8 and packet[7] == 1:
+                        await self.tunnels.prepare_packet_endpoints(packet)
                         packet, count = rewrite_giop_ior_strings(
                             packet, self.tunnels.resolve_endpoint
                         )
@@ -187,7 +197,6 @@ class ClientAgent:
         finally:
             await self.tunnels.close_all()
 
-
 def main() -> None:
     parser = argparse.ArgumentParser(description="Tango client mTLS + IOR rewrite agent")
     parser.add_argument("--listen-port", type=int, default=int(os.getenv("CLIENT_PORT", "11001")))
@@ -214,7 +223,6 @@ def main() -> None:
         server_hostname=args.server_hostname,
     )
     asyncio.run(agent.run())
-
 
 if __name__ == "__main__":
     main()
