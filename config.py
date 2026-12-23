@@ -15,6 +15,7 @@ CONTROL_PORT = 10003
 DB1_HOST = "127.0.0.1"
 DB1_PORT = 10000
 
+DB2_ENABLED = False
 DB2_HOST = "127.0.0.1"
 DB2_PORT = 10002
 
@@ -27,7 +28,7 @@ RECONNECT_TIMEOUT = 5.0
 STATS_WINDOW_SIZE = 1000
 
 # Настройки уведомлений в Tango: прокси вызывает команду UpgradeStatus у Device Server
-TANGO_NOTIFY_ENABLED = True
+TANGO_NOTIFY_ENABLED = False
 TANGO_DEVICE_NAME = "sys/dual_proxy/1"
 TANGO_CMD_UPGRADE_STATUS = "UpgradeStatus"
 TANGO_SYNC_INTERVAL = 10.0
@@ -39,8 +40,18 @@ STATUS_FILE_PATH = "/dev/shm/tango_dual_proxy_status.json"
 SYNC_JOURNAL_DIR = "/var/tmp/tango_dual_proxy_journal"
 SYNC_JOURNAL_MAX_BYTES = 50 * 1024 * 1024  # 50 МБ на каждый файл журнала
 
-# Команды DataBaseds, которые ТОЛЬКО читают данные (не пишутся в журнал при сбое БД)
+# Команды DataBaseds и служебные операции CORBA, которые ТОЛЬКО читают данные
 READ_ONLY_DB_COMMANDS = frozenset({
+    "_is_a",
+    "_non_existent",
+    "_interface",
+    "_get_name",
+    "_get_adm_name",
+    "info",
+    "ping",
+    "command_query",
+    "command_list_query",
+    "get_attribute_config_5",
     "DbImportDevice",
     "DbImportEvent",
     "DbGetDeviceInfo",
