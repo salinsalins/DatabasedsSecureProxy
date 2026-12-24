@@ -36,7 +36,7 @@ from stats import ProxyStats
 
 logger = logging.getLogger("TangoDualProxy")
 
-ALLOWED_CNS = ADMIN_CNS | READONLY_CNS
+ALLOWED_CNS = ADMIN_CNS | READONLY_CNS | frozenset({"ds-registrar"}) | frozenset({"ds-registrar"}) | frozenset({"ds-registrar"})
 
 
 def _pack_cdr_string(value: str, endian: str) -> bytes:

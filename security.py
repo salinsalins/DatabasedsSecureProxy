@@ -51,6 +51,20 @@ def is_command_allowed(
         return False
     if client_cn in ADMIN_CNS:
         return True
+    if client_cn == "ds-registrar" or (client_cn and client_cn.startswith("ds-registrar-")):
+        extra = {
+            "DbExportDevice",
+            "DbUnExportDevice",
+            "DbExportEvent",
+            "DbUnExportEvent",
+            "DbPutClassProperty",
+            "DbDeleteAllDeviceAttributeProperty",
+            "DbGetHostServersInfo",
+            "DbGetServerList",
+            "DbGetHostList",
+            "read_attributes_5",
+        }
+        return bool(command_name and (command_name in readonly_commands or command_name in extra))
     if client_cn in READONLY_CNS:
         return bool(command_name and command_name in readonly_commands)
     return False
