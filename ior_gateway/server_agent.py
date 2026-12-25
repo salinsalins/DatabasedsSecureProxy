@@ -384,7 +384,7 @@ def extract_db_export_device_route(
     if b"DbExportDevice" in frame.body and b"IOR:" in frame.body:
         m=__import__("re").search(rb"IOR:[0-9a-fA-F]+", frame.body)
         ep=_extract_endpoint_from_ior(m.group(0).decode()) if m else None
-        if ep: return ep[0], ep[1], ep[2], "DbExportDevice"
+        if ep and ep[0]: return ep[0], ep[1], ep[2], "DbExportDevice"
     try:
         _req_key, operation, cdr = parse_request_header(frame)
     except ValueError:
@@ -841,6 +841,16 @@ class NodeServerAgent:
                         await writer.wait_closed()
                     except Exception:
                         pass
+
+    async def _db2ds(self, db_reader: asyncio.StreamReader, ds_writer: asyncio.StreamWriter) -> None:
+        from ior_gateway.giop_ior_rewriter import rewrite_giop_ior_strings
+        try:
+            while (frame := await read_giop_frame(db_reader)) is not None:
+                raw, _ = rewrite_giop_ior_strings(frame.raw_bytes(), lambda _h, _p: (self.db_listen_host, self.db_listen_port))
+                ds_writer.write(raw)
+                await ds_writer.drain()
+        except (ConnectionResetError, BrokenPipeError, asyncio.CancelledError):
+            pass
 
     async def serve(self) -> None:
         mtls_server = await asyncio.start_server(
