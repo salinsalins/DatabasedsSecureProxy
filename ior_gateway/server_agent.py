@@ -420,6 +420,7 @@ def _rewrite_export_giop_bytes(
     public_port: int,
 ) -> bytes:
     for fn_name in (
+        "rewrite_giop_ior_strings",
         "rewrite_giop_message",
         "rewrite_giop_ior",
         "rewrite_message_iors",
