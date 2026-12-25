@@ -59,6 +59,7 @@ def is_command_allowed(
             "DbUnExportEvent",
             "DbPutClassProperty",
             "DbDeleteAllDeviceAttributeProperty",
+            "DbDeleteDeviceProperty",
             "DbGetHostServersInfo",
             "DbGetServerList",
             "DbGetHostList",
