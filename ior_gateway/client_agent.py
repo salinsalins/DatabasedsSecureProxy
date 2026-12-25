@@ -31,7 +31,7 @@ def build_client_ssl_context(ca_file: str, cert_file: str, key_file: str) -> ssl
 def _create_bound_local_socket() -> tuple[socket.socket, int]:
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    sock.bind(("localhost", 0))
+    sock.bind(("127.0.0.1", 0))
     sock.listen(128)
     sock.setblocking(False)
     return sock, sock.getsockname()[1]
@@ -62,7 +62,7 @@ class DynamicTunnelPool:
         async with self._lock:
             local_port = self.endpoints_to_local.get(key)
             if local_port is not None:
-                return ("localhost", local_port)
+                return ("127.0.0.1", local_port)
 
             sock, local_port = _create_bound_local_socket()
             server = await asyncio.start_server(
@@ -74,7 +74,7 @@ class DynamicTunnelPool:
             logger.info(
                 f"mTLS tunnel active on localhost port {local_port} -> {remote_host} port {remote_port}"
             )
-            return ("localhost", local_port)
+            return ("127.0.0.1", local_port)
 
     async def prepare_packet_endpoints(self, packet: bytes) -> None:
         import re
@@ -92,7 +92,7 @@ class DynamicTunnelPool:
         local_port = self.endpoints_to_local.get((remote_host, remote_port))
         if local_port is None:
             return (remote_host, remote_port)
-        return ("localhost", local_port)
+        return ("127.0.0.1", local_port)
 
     async def _handle_ds_client(
         self,
