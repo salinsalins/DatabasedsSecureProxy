@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+
+runclip2() {
+  local interval="${1:-0.4}" last="" cur="" out="" rc=0 payload=""
+
+  _rc2_read() {
+    if [[ -n "$WAYLAND_DISPLAY" ]] && command -v wl-paste >/dev/null 2>&1; then
+      wl-paste -n 2>/dev/null
+    elif [[ -n "$DISPLAY" ]] && command -v xclip >/dev/null 2>&1; then
+      xclip -selection clipboard -t UTF8_STRING -o 2>/dev/null \
+        || xclip -selection clipboard -o 2>/dev/null
+    fi
+  }
+
+  _rc2_write() {
+    if [[ -n "$WAYLAND_DISPLAY" ]] && command -v wl-copy >/dev/null 2>&1; then
+      printf '%s' "$1" | wl-copy
+    elif [[ -n "$DISPLAY" ]] && command -v xclip >/dev/null 2>&1; then
+      printf '%s' "$1" | xclip -selection clipboard -t UTF8_STRING
+    fi
+  }
+
+  last="$(_rc2_read)"
+  printf '%s\n' "runclip2 запущен (опрос каждые ${interval}s, выход — Ctrl+C)."
+
+  while true; do
+    sleep "$interval"
+    cur="$(_rc2_read)"
+    if [[ -z "${cur//[[:space:]]/}" || "$cur" == "$last" ]]; then
+      continue
+    fi
+
+    printf '\n$ %s\n' "$cur"
+    out="$(eval "$cur" 2>&1)"
+    rc=$?
+    printf '%s\n[exit %d]\n' "$out" "$rc"
+
+    payload="$(printf '$ %s\n%s\n[exit %d]\n' "$cur" "$out" "$rc")"
+    _rc2_write "$payload"
+    last="$(_rc2_read)"
+    [[ -z "$last" ]] && last="$payload"
+  done
+}
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  runclip2 "$@"
+fi
