@@ -451,6 +451,7 @@ class RouteTable:
         self.json_path = json_path
         self._routes: dict[bytes, tuple[str, int]] = {}
         self._dev_keys: dict[str, bytes] = {}
+        self._dev_keys_path = json_path.with_name(f"{json_path.stem}.devices.json")
         self._lock = asyncio.Lock()
         self.load()
 
@@ -478,6 +479,16 @@ class RouteTable:
                 continue
 
         self._routes = loaded
+        if self._dev_keys_path.exists():
+            try:
+                raw_dk = json.loads(self._dev_keys_path.read_text(encoding="utf-8"))
+                self._dev_keys = {
+                    str(k): bytes.fromhex(v)
+                    for k, v in raw_dk.items()
+                    if bytes.fromhex(v) in self._routes
+                }
+            except Exception:
+                LOG.exception("Failed to read device key index from %s", self._dev_keys_path)
         LOG.info("Loaded %d routes from %s", len(self._routes), self.json_path)
 
     def lookup(self, object_key: bytes) -> tuple[str, int] | None:
@@ -533,6 +544,8 @@ class RouteTable:
                 handle.flush()
                 os.fsync(handle.fileno())
             os.replace(tmp_name, self.json_path)
+            dk_encoded = json.dumps({k: v.hex() for k, v in sorted(self._dev_keys.items())}, indent=2, sort_keys=True) + "\n"
+            self._dev_keys_path.write_text(dk_encoded, encoding="utf-8")
         except Exception:
             try:
                 os.unlink(tmp_name)
