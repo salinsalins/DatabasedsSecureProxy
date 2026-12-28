@@ -715,61 +715,119 @@ class NodeServerAgent:
                     else target_host
                 )
 
-            backend_reader, backend_writer = await asyncio.wait_for(
-                asyncio.open_connection(connect_host, target_port),
-                timeout=5.0,
-            )
+            backends: dict[
+                tuple[str, int],
+                tuple[asyncio.StreamReader, asyncio.StreamWriter],
+            ] = {}
+            pump_tasks: list[asyncio.Task[None]] = []
+            client_write_lock = asyncio.Lock()
 
-            for frame in raw_frames:
-                backend_writer.write(frame.raw_bytes())
-            await backend_writer.drain()
-
-            async def forward_client_to_backend() -> None:
+            async def pump_backend(
+                b_reader: asyncio.StreamReader,
+            ) -> None:
                 try:
                     while True:
-                        next_msg = await _read_request_with_fragments(
-                            client_reader
-                        )
-                        if next_msg is None:
+                        chunk = await b_reader.read(65536)
+                        if not chunk:
                             break
-                        next_assembled, next_frames = next_msg
-                        if next_assembled.msg_type == GIOP_MSG_REQUEST:
-                            next_key, next_op, _ = parse_request_header(
-                                next_assembled
-                            )
-                            next_is_db = self._is_db_target(next_key, next_op)
-                            if not self._check_mtls_operation(
-                                peer_cn, next_is_db, next_op, peer
-                            ):
+                        async with client_write_lock:
+                            if client_writer.is_closing():
                                 break
-                        for frame in next_frames:
-                            backend_writer.write(frame.raw_bytes())
-                        await backend_writer.drain()
+                            client_writer.write(chunk)
+                            await client_writer.drain()
                 except (
                     ConnectionResetError,
                     BrokenPipeError,
                     asyncio.CancelledError,
                 ):
                     pass
-                except ValueError as exc:
-                    LOG.warning(
-                        "mTLS GIOP parse error from %s (CN=%r): %s",
-                        peer,
-                        peer_cn,
-                        exc,
+
+            async def get_backend(
+                b_host: str,
+                b_port: int,
+            ) -> asyncio.StreamWriter:
+                ep = (b_host, b_port)
+                existing = backends.get(ep)
+                if existing is not None and not existing[1].is_closing():
+                    return existing[1]
+                b_reader, b_writer = await asyncio.wait_for(
+                    asyncio.open_connection(b_host, b_port),
+                    timeout=5.0,
+                )
+                backends[ep] = (b_reader, b_writer)
+                pump_tasks.append(asyncio.create_task(pump_backend(b_reader)))
+                return b_writer
+
+            active_writer = await get_backend(connect_host, target_port)
+            for frame in raw_frames:
+                active_writer.write(frame.raw_bytes())
+            await active_writer.drain()
+
+            try:
+                while True:
+                    next_msg = await _read_request_with_fragments(
+                        client_reader
                     )
-                finally:
-                    if not backend_writer.is_closing():
-                        backend_writer.close()
+                    if next_msg is None:
+                        break
+                    next_assembled, next_frames = next_msg
+                    if next_assembled.msg_type == GIOP_MSG_REQUEST:
+                        next_key, next_op, _ = parse_request_header(
+                            next_assembled
+                        )
+                        next_is_db = self._is_db_target(next_key, next_op)
+                        if not self._check_mtls_operation(
+                            peer_cn, next_is_db, next_op, peer
+                        ):
+                            break
+                        if next_is_db:
+                            n_host = self.db_upstream_host
+                            n_port = self.db_upstream_port
+                        else:
+                            n_target = self.route_table.lookup(next_key)
+                            if n_target is None:
+                                LOG.warning(
+                                    "Unknown object_key=%s from %s (CN=%r)",
+                                    next_key.hex(),
+                                    peer,
+                                    peer_cn,
+                                )
+                                break
+                            nt_host, n_port = n_target
+                            n_host = (
+                                self.local_bind_host
+                                if nt_host in ("0.0.0.0", "::", "")
+                                else nt_host
+                            )
+                        active_writer = await get_backend(n_host, n_port)
+                    for frame in next_frames:
+                        active_writer.write(frame.raw_bytes())
+                    await active_writer.drain()
+            except (
+                ConnectionResetError,
+                BrokenPipeError,
+                asyncio.CancelledError,
+            ):
+                pass
+            except ValueError as exc:
+                LOG.warning(
+                    "mTLS GIOP parse error from %s (CN=%r): %s",
+                    peer,
+                    peer_cn,
+                    exc,
+                )
+            finally:
+                for task in pump_tasks:
+                    task.cancel()
+                if pump_tasks:
+                    await asyncio.gather(*pump_tasks, return_exceptions=True)
+                for _br, bw in backends.values():
+                    if not bw.is_closing():
+                        bw.close()
                         try:
-                            await backend_writer.wait_closed()
+                            await bw.wait_closed()
                         except Exception:
                             pass
-
-            await asyncio.gather(
-                forward_client_to_backend(),
-                _pipe(backend_reader, client_writer),
-            )
         except Exception as exc:
             LOG.warning(
                 "mTLS session error from %s (CN=%r): %s",
