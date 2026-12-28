@@ -384,37 +384,31 @@ def extract_db_export_device_route(
 ) -> tuple[bytes, str, int, str] | None:
     if frame.msg_type != GIOP_MSG_REQUEST:
         return None
-    if b"DbExportDevice" in frame.body and b"IOR:" in frame.body:
-        m=__import__("re").search(rb"IOR:[0-9a-fA-F]+", frame.body)
-        ep=_extract_endpoint_from_ior(m.group(0).decode()) if m else None
-        if ep and ep[0]: return ep[0], ep[1], ep[2], "DbExportDevice"
-    try:
-        _req_key, operation, cdr = parse_request_header(frame)
-    except ValueError:
+    if b"DbExportDevice" not in frame.body or b"IOR:" not in frame.body:
         return None
-
-    if operation != "DbExportDevice":
+    m = __import__("re").search(rb"IOR:[0-9a-fA-F]+", frame.body)
+    ep = _extract_endpoint_from_ior(m.group(0).decode()) if m else None
+    if not ep or not ep[0]:
         return None
-
-    try:
-        argc = cdr.read_u32()
-        if argc < 2 or argc > 64:
-            return None
-        args = [cdr.read_string() for _ in range(argc)]
-    except ValueError:
-        return None
-
-    dev_name = args[0]
-    ior_str = args[1]
-    arg_host = args[2] if len(args) >= 3 and args[2] else None
-
-    endpoint = _extract_endpoint_from_ior(ior_str)
-    if endpoint is None:
-        return None
-
-    object_key, ior_host, port = endpoint
-    host = arg_host or ior_host
-    return object_key, host, port, dev_name
+    dev_name = "DbExportDevice"
+    ior_pos = m.start()
+    if ior_pos >= 8:
+        import struct
+        endian = "<" if frame.little_endian else ">"
+        for back in range(8, min(ior_pos, 260), 4):
+            pos = ior_pos - back
+            slen = struct.unpack_from(endian + "I", frame.body, pos - 4)[0]
+            if 3 <= slen <= 128 and pos + slen <= ior_pos - 4:
+                raw = frame.body[pos : pos + slen - 1]
+                if frame.body[pos + slen - 1 : pos + slen] == b"\x00" and raw.count(b"/") >= 2:
+                    try:
+                        cand = raw.decode("ascii")
+                        if all(33 <= ord(c) <= 126 for c in cand):
+                            dev_name = cand
+                            break
+                    except UnicodeDecodeError:
+                        pass
+    return ep[0], ep[1], ep[2], dev_name
 
 
 def _rewrite_export_giop_bytes(
@@ -456,6 +450,7 @@ class RouteTable:
     def __init__(self, json_path: Path) -> None:
         self.json_path = json_path
         self._routes: dict[bytes, tuple[str, int]] = {}
+        self._dev_keys: dict[str, bytes] = {}
         self._lock = asyncio.Lock()
         self.load()
 
@@ -497,9 +492,20 @@ class RouteTable:
     ) -> None:
         async with self._lock:
             new_target = (host, port)
-            if self._routes.get(object_key) == new_target:
+            norm_dev = dev_name.strip().lower()
+            if norm_dev == "dbexportdevice":
+                norm_dev = ""
+            prev_key = self._dev_keys.get(norm_dev) if norm_dev else None
+            stale_removed = False
+            if prev_key is not None and prev_key != object_key:
+                stale_removed = self._routes.pop(prev_key, None) is not None
+            if not stale_removed and self._routes.get(object_key) == new_target:
+                if norm_dev:
+                    self._dev_keys[norm_dev] = object_key
                 return
             self._routes[object_key] = new_target
+            if norm_dev:
+                self._dev_keys[norm_dev] = object_key
             self._save_atomic()
         LOG.info(
             "Registered route dev=%s object_key=%s -> %s:%d",
