@@ -46,6 +46,9 @@ DS_REGISTRAR_OPS = DB_READ_OPS | frozenset(
     {
         "DbExportDevice",
         "DbUnExportDevice",
+        "DbUnExportServer",
+        "DbPutDeviceAttributeProperty2",
+        "DbDeleteDeviceAttributeProperty",
     }
 )
 

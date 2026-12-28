@@ -55,10 +55,13 @@ def is_command_allowed(
         extra = {
             "DbExportDevice",
             "DbUnExportDevice",
+            "DbUnExportServer",
             "DbExportEvent",
             "DbUnExportEvent",
             "DbPutClassProperty",
             "DbDeleteAllDeviceAttributeProperty",
+            "DbPutDeviceAttributeProperty2",
+            "DbDeleteDeviceAttributeProperty",
             "DbDeleteDeviceProperty",
             "DbGetHostServersInfo",
             "DbGetServerList",
