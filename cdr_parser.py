@@ -180,16 +180,81 @@ def extract_clean_tango_reply(giop_packet: bytes):
     return (reply_status, giop_packet[reader.offset:])
 
 
-async def read_giop_message(reader: asyncio.StreamReader) -> bytes:
+async def read_giop_message(
+    reader: asyncio.StreamReader,
+    max_frame_size: int = 16 * 1024 * 1024,
+) -> bytes:
     header = await reader.readexactly(12)
     if header[:4] != b"GIOP":
-        raise ValueError(f"Invalid GIOP header: {header[:4]}")
+        raise ValueError(f"Invalid GIOP header: {header[:4]!r}")
 
     flags = header[6]
     endian_fmt = "<I" if (flags & 0x01) else ">I"
     body_len = struct.unpack(endian_fmt, header[8:12])[0]
+    if body_len > max_frame_size:
+        raise ValueError(f"GIOP frame too large: {body_len}")
     body = await reader.readexactly(body_len)
     return header + body
+
+
+async def read_giop_reply_chain(
+    reader: asyncio.StreamReader,
+    max_assembled_size: int = 16 * 1024 * 1024,
+) -> bytes:
+    """Read one Reply chain and return a single unfragmented GIOP Reply frame."""
+    first = await read_giop_message(reader, max_frame_size=max_assembled_size)
+    if len(first) < 12 or first[7] != 1:
+        return first
+
+    more = bool(first[6] & 0x02)
+    if not more:
+        return first
+
+    major = first[4]
+    minor = first[5]
+    flags = first[6]
+    little_endian = bool(flags & 0x01)
+    endian = "<" if little_endian else ">"
+    combined = bytearray(first[12:])
+
+    reply_request_id: bytes | None = None
+    if major == 1 and minor == 2:
+        if len(combined) < 4:
+            raise ValueError("Short GIOP 1.2 Reply header")
+        reply_request_id = bytes(combined[:4])
+
+    if len(combined) > max_assembled_size:
+        raise ValueError("GIOP Reply too large")
+
+    while more:
+        fragment = await read_giop_message(reader, max_frame_size=max_assembled_size)
+        if len(fragment) < 12:
+            raise ValueError("Truncated GIOP Fragment")
+        if fragment[7] != 7:
+            raise ValueError(f"Expected GIOP Fragment (7), got {fragment[7]}")
+        if fragment[4:6] != bytes((major, minor)):
+            raise ValueError("GIOP Fragment version differs from Reply")
+        if bool(fragment[6] & 0x01) != little_endian:
+            raise ValueError("GIOP Fragment byte order differs from Reply")
+
+        fragment_body = fragment[12:]
+        if major == 1 and minor == 2:
+            if len(fragment_body) < 4:
+                raise ValueError("Short GIOP 1.2 Fragment header")
+            if reply_request_id is not None and fragment_body[:4] != reply_request_id:
+                raise ValueError("GIOP Fragment request ID differs from Reply")
+            fragment_body = fragment_body[4:]
+
+        if len(combined) + len(fragment_body) > max_assembled_size:
+            raise ValueError("GIOP Reply too large")
+        combined.extend(fragment_body)
+        more = bool(fragment[6] & 0x02)
+
+    assembled = bytearray(first[:12])
+    assembled[6] &= ~0x02
+    struct.pack_into(f"{endian}I", assembled, 8, len(combined))
+    assembled.extend(combined)
+    return bytes(assembled)
 
 
 def extract_request_id(giop_packet: bytes) -> int:

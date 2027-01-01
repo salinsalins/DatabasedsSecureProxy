@@ -8,7 +8,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from cdr_parser import read_giop_message
+from cdr_parser import read_giop_message, read_giop_reply_chain
 from ior_gateway.giop_ior_rewriter import rewrite_giop_ior_strings
 from ior_gateway.ior_codec import parse_ior_endpoints
 
@@ -36,6 +36,15 @@ def _create_bound_local_socket() -> tuple[socket.socket, int]:
     sock.setblocking(False)
     return sock, sock.getsockname()[1]
 
+async def close_writer(writer: asyncio.StreamWriter | None) -> None:
+    if writer is None or writer.is_closing():
+        return
+    writer.close()
+    try:
+        await writer.wait_closed()
+    except (ConnectionResetError, BrokenPipeError, asyncio.CancelledError):
+        pass
+
 async def pipe_raw(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
     try:
         while True:
@@ -47,17 +56,20 @@ async def pipe_raw(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -
     except (ConnectionResetError, BrokenPipeError, asyncio.CancelledError):
         pass
     finally:
-        if not writer.is_closing():
-            writer.close()
+        await close_writer(writer)
 
 class DynamicTunnelPool:
     def __init__(self, ssl_ctx: ssl.SSLContext):
         self.ssl_ctx = ssl_ctx
         self.endpoints_to_local: dict[tuple[str, int], int] = {}
         self.servers: list[asyncio.AbstractServer] = []
+        self._connections: set[tuple[asyncio.StreamWriter, asyncio.StreamWriter]] = set()
         self._lock = asyncio.Lock()
 
     async def ensure_endpoint(self, remote_host: str, remote_port: int) -> tuple[str, int]:
+        if not remote_host or not (1 <= remote_port <= 65535):
+            raise ValueError(f"Invalid tunnel endpoint: {remote_host}:{remote_port}")
+
         key = (remote_host, remote_port)
         async with self._lock:
             local_port = self.endpoints_to_local.get(key)
@@ -110,17 +122,42 @@ class DynamicTunnelPool:
             )
         except Exception as e:
             logger.error(f"DS mTLS connect failed ({remote_host} port {remote_port}): {e}")
-            local_writer.close()
+            await close_writer(local_writer)
             return
 
+        connection = (local_writer, remote_writer)
+        self._connections.add(connection)
         t1 = asyncio.create_task(pipe_raw(local_reader, remote_writer))
         t2 = asyncio.create_task(pipe_raw(remote_reader, local_writer))
-        await asyncio.gather(t1, t2, return_exceptions=True)
+        try:
+            done, pending = await asyncio.wait(
+                (t1, t2),
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+        finally:
+            self._connections.discard(connection)
+            await close_writer(local_writer)
+            await close_writer(remote_writer)
 
     async def close_all(self) -> None:
-        for srv in self.servers:
-            srv.close()
+        for server in self.servers:
+            server.close()
+        await asyncio.gather(
+            *(server.wait_closed() for server in self.servers),
+            return_exceptions=True,
+        )
+
+        connections = list(self._connections)
+        for local_writer, remote_writer in connections:
+            await close_writer(local_writer)
+            await close_writer(remote_writer)
+
+        self._connections.clear()
         self.servers.clear()
+        self.endpoints_to_local.clear()
 
 class ClientAgent:
     def __init__(
@@ -154,13 +191,13 @@ class ClientAgent:
             logger.error(
                 f"Proxy mTLS connect failed ({self.proxy_host} port {self.proxy_port}): {e}"
             )
-            client_writer.close()
+            await close_writer(client_writer)
             return
 
         async def proxy_to_client() -> None:
             try:
                 while True:
-                    packet = await read_giop_message(proxy_reader)
+                    packet = await read_giop_reply_chain(proxy_reader)
                     if len(packet) >= 8 and packet[7] == 1:
                         await self.tunnels.prepare_packet_endpoints(packet)
                         packet, count = rewrite_giop_ior_strings(
@@ -170,15 +207,26 @@ class ClientAgent:
                             logger.info(f"Rewrote {count} IOR endpoint(s) in DB reply")
                     client_writer.write(packet)
                     await client_writer.drain()
-            except (asyncio.IncompleteReadError, ConnectionResetError, BrokenPipeError):
-                pass
+            except (asyncio.IncompleteReadError, ConnectionResetError, BrokenPipeError, ValueError) as exc:
+                if isinstance(exc, ValueError):
+                    logger.warning("GIOP Reply assembly failed: %s", exc)
             finally:
                 if not client_writer.is_closing():
-                    client_writer.close()
+                    await close_writer(client_writer)
 
         t_up = asyncio.create_task(pipe_raw(client_reader, proxy_writer))
         t_down = asyncio.create_task(proxy_to_client())
-        await asyncio.gather(t_up, t_down, return_exceptions=True)
+        try:
+            done, pending = await asyncio.wait(
+                (t_up, t_down),
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+        finally:
+            await close_writer(proxy_writer)
+            await close_writer(client_writer)
 
     async def run(self) -> None:
         server = await asyncio.start_server(
@@ -195,6 +243,8 @@ class ClientAgent:
             async with server:
                 await server.serve_forever()
         finally:
+            server.close()
+            await server.wait_closed()
             await self.tunnels.close_all()
 
 def main() -> None:

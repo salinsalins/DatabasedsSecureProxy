@@ -1,5 +1,6 @@
 import struct
 from dataclasses import dataclass
+from typing import Callable
 
 TAG_INTERNET_IOP = 0
 
@@ -121,8 +122,9 @@ def parse_ior_endpoints(ior_str: str) -> list[IiopEndpoint]:
 
 def rewrite_ior_endpoint(
     ior_str: str,
-    new_host: str,
-    new_port: int,
+    new_host: str | None = None,
+    new_port: int | None = None,
+    resolver: Callable[[str, int], tuple[str, int]] | None = None,
 ) -> tuple[str, list[IiopEndpoint]]:
     if not ior_str.startswith("IOR:"):
         raise ValueError("String does not start with 'IOR:'")
@@ -143,8 +145,17 @@ def rewrite_ior_endpoint(
         tag, offset = _read_ulong(raw, offset, endian)
         profile_data, offset = _read_octets(raw, offset, endian)
         if tag == TAG_INTERNET_IOP:
+            _original_profile, ep = _rewrite_iiop_profile(profile_data)
+            if resolver is not None:
+                resolved_host, resolved_port = resolver(ep.host, ep.port)
+            else:
+                resolved_host = ep.host if new_host is None else new_host
+                resolved_port = ep.port if new_port is None else new_port
+
             new_profile, ep = _rewrite_iiop_profile(
-                profile_data, new_host=new_host, new_port=new_port
+                profile_data,
+                new_host=resolved_host,
+                new_port=resolved_port,
             )
             original_endpoints.append(ep)
             _write_ulong(out, tag, endian)

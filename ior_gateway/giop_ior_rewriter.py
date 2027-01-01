@@ -45,7 +45,14 @@ def rewrite_giop_ior_strings(
         if (new_host, new_port) == (endpoints[0].host, endpoints[0].port):
             continue
 
-        new_ior_text, _ = rewrite_ior_endpoint(ior_text, new_host, new_port)
+        new_ior_text, rewritten_endpoints = rewrite_ior_endpoint(
+            ior_text,
+            resolver=resolver,
+        )
+        if new_ior_text == ior_text:
+            continue
+        if not rewritten_endpoints:
+            continue
         new_raw = new_ior_text.encode("ascii") + b"\x00"
 
         old_pad = (4 - (raw_end % 4)) % 4
