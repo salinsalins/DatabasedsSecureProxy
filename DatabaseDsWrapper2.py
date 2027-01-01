@@ -4,6 +4,7 @@ import logging
 import os
 import random
 import struct
+import tempfile
 import time
 
 try:
@@ -119,12 +120,24 @@ class ProxyMonitor:
             "both_dead": (self.state["DB1"]["alive"] is False and self.state["DB2"]["alive"] is False),
             "servers": self.state,
         }
-        tmp_path = f"{self.status_file}.tmp.{os.getpid()}"
+        tmp_path = None
         try:
-            with open(tmp_path, "w", encoding="utf-8") as f:
+            fd, tmp_path = tempfile.mkstemp(
+                prefix=".tango_dual_proxy_status.",
+                suffix=".tmp",
+                dir=os.path.dirname(self.status_file) or ".",
+            )
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
                 json.dump(payload, f, ensure_ascii=False, indent=2)
+                f.flush()
+                os.fsync(f.fileno())
             os.replace(tmp_path, self.status_file)
         except OSError as e:
+            if tmp_path:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
             logger.error(f"Failed to write status file {self.status_file}: {e}")
 
     def _build_summary(self) -> str:
@@ -298,7 +311,10 @@ def extract_clean_tango_reply(giop_packet: bytes):
     return (reply_status, giop_packet[reader.offset:])
 
 
-async def read_giop_message(reader: asyncio.StreamReader) -> bytes:
+async def read_giop_message(
+    reader: asyncio.StreamReader,
+    max_frame_size: int = 16 * 1024 * 1024,
+) -> bytes:
     header = await reader.readexactly(12)
     if header[:4] != b"GIOP":
         raise ValueError(f"Invalid GIOP header: {header[:4]}")
@@ -306,6 +322,8 @@ async def read_giop_message(reader: asyncio.StreamReader) -> bytes:
     flags = header[6]
     endian_fmt = "<I" if (flags & 0x01) else ">I"
     body_len = struct.unpack(endian_fmt, header[8:12])[0]
+    if body_len > max_frame_size:
+        raise ValueError(f"GIOP frame too large: {body_len}")
     body = await reader.readexactly(body_len)
     return header + body
 

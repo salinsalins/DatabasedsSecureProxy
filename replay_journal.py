@@ -66,6 +66,8 @@ def recv_exact(sock: socket.socket, n: int) -> bytes:
 def recv_giop_message(sock: socket.socket) -> tuple[int, int, str, int, bytes]:
     header = recv_exact(sock, 12)
     major, minor, endian, msg_type, msg_size = parse_giop_header(header)
+    if msg_size > 16 * 1024 * 1024:
+        raise ValueError(f"GIOP frame too large: {msg_size}")
     body = recv_exact(sock, msg_size)
     return major, minor, endian, msg_type, header + body
 

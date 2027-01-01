@@ -3,6 +3,7 @@ import json
 import logging
 import os
 import struct
+import tempfile
 import time
 
 from config import (
@@ -164,12 +165,24 @@ class ProxyMonitor:
             "both_dead": (self.state["DB1"]["alive"] is False and self.state["DB2"]["alive"] is False),
             "servers": self.state,
         }
-        tmp_path = f"{self.status_file}.tmp.{os.getpid()}"
+        tmp_path = None
         try:
-            with open(tmp_path, "w", encoding="utf-8") as f:
+            fd, tmp_path = tempfile.mkstemp(
+                prefix=".tango_dual_proxy_status.",
+                suffix=".tmp",
+                dir=os.path.dirname(self.status_file) or ".",
+            )
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
                 json.dump(payload, f, ensure_ascii=False, indent=2)
+                f.flush()
+                os.fsync(f.fileno())
             os.replace(tmp_path, self.status_file)
         except OSError as e:
+            if tmp_path:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
             logger.error(f"Failed to write status file {self.status_file}: {e}")
 
     async def flush_to_tango(self):

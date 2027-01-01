@@ -9,6 +9,7 @@ from cdr_parser import (
     extract_request_id,
     extract_tango_request_command,
     read_giop_message,
+    read_giop_reply_chain,
 )
 from config import (
     DB1_HOST,
@@ -623,7 +624,7 @@ class ClientSession:
 
             try:
                 while ch.alive and not self.closed:
-                    packet = await read_giop_message(ch.reader)
+                    packet = await read_giop_reply_chain(ch.reader)
                     try:
                         await self.handle_reply(ch, packet)
                     except Exception as e:

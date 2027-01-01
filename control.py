@@ -10,6 +10,9 @@ from stats import ProxyStats
 
 logger = logging.getLogger("TangoDualProxy")
 
+CONTROL_MAX_HEADERS = 16 * 1024
+CONTROL_MAX_BODY = 64 * 1024
+
 
 class ControlServer:
     # Локальный HTTP/JSON сервер управления работающим прокси и чтения статистики
@@ -170,7 +173,13 @@ class ControlServer:
 
     async def _handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
         try:
-            raw_headers = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=2.0)
+            raw_headers = await asyncio.wait_for(
+                reader.readuntil(b"\r\n\r\n"),
+                timeout=2.0,
+            )
+            if len(raw_headers) > CONTROL_MAX_HEADERS:
+                await self._send_http_json(writer, 413, {"ok": False, "error": "Headers too large"})
+                return
             header_lines = raw_headers.decode("utf-8", errors="replace").split("\r\n")
             request_line = header_lines[0].split()
             if len(request_line) < 2:
@@ -181,7 +190,17 @@ class ControlServer:
             content_length = 0
             for line in header_lines[1:]:
                 if line.lower().startswith("content-length:"):
-                    content_length = int(line.split(":", 1)[1].strip())
+                    try:
+                        content_length = int(line.split(":", 1)[1].strip())
+                    except (TypeError, ValueError):
+                        await self._send_http_json(writer, 400, {"ok": False, "error": "Invalid Content-Length"})
+                        return
+                    if content_length < 0:
+                        await self._send_http_json(writer, 400, {"ok": False, "error": "Invalid Content-Length"})
+                        return
+                    if content_length > CONTROL_MAX_BODY:
+                        await self._send_http_json(writer, 413, {"ok": False, "error": "Request body too large"})
+                        return
 
             body_bytes = b""
             if content_length > 0:
@@ -219,7 +238,7 @@ class ControlServer:
             logger.error(f"[CONTROL] Request error: {e}")
             try:
                 if not writer.is_closing():
-                    await self._send_http_json(writer, 500, {"ok": False, "error": str(e)})
+                    await self._send_http_json(writer, 500, {"ok": False, "error": "Internal server error"})
             except Exception:
                 pass
         finally:

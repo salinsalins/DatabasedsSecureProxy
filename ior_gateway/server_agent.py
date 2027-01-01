@@ -313,7 +313,11 @@ def extract_db_export_device_route(
         return None
 
     object_key, ior_host, port = endpoint
-    host = arg_host or ior_host
+    if not ior_host or not (1 <= port <= 65535):
+        return None
+    host = ior_host
+    if arg_host:
+        LOG.debug("Ignoring caller-provided route host=%s; using IOR host=%s", arg_host, ior_host)
     return object_key, host, port, dev_name
 
 
@@ -343,6 +347,8 @@ class RouteTable:
                     host, port = str(target["host"]), int(target["port"])
                 else:
                     continue
+                if not host or not (1 <= port <= 65535):
+                    continue
                 loaded[key_bytes] = (host, port)
             except (TypeError, ValueError, KeyError):
                 continue
@@ -360,6 +366,8 @@ class RouteTable:
         port: int,
         dev_name: str = "",
     ) -> None:
+        if not host or not isinstance(port, int) or not (1 <= port <= 65535):
+            raise ValueError(f"Invalid route endpoint: {host}:{port}")
         async with self._lock:
             new_target = (host, port)
             if self._routes.get(object_key) == new_target:
